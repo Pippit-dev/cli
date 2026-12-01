@@ -151,3 +151,104 @@ func TestListRunCreditsJSONLStdoutPureStream(t *testing.T) {
 		t.Fatalf("expected summary on stderr: %s", stderr.String())
 	}
 }
+
+func TestListRunCreditsJSONResumeRefusesOverwriteAndSuggestsPart2(t *testing.T) {
+	origInterval, origBackoff := runCreditsPageInterval, runCreditsBaseBackoff
+	runCreditsPageInterval = 0
+	runCreditsBaseBackoff = time.Millisecond
+	t.Cleanup(func() {
+		runCreditsPageInterval = origInterval
+		runCreditsBaseBackoff = origBackoff
+	})
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ret":"0","data":{"items":[{"runId":"run-1","threadId":"t-1","projectId":"","userId":"10","createdAt":"2026-12-01T18:00:00+08:00","modelKey":"Seedance_2.5","resolution":"720p","status":"deducted","preDeducted":0,"deducted":50,"returned":0,"historyIds":["h1"]}],"nextCursor":"json-cur-1","hasMore":true}}`))
+		case 2:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"ret":"3","errmsg":"denied"}`))
+		case 3:
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req["cursor"] != "json-cur-1" {
+				t.Fatalf("resume cursor = %#v, want json-cur-1", req["cursor"])
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ret":"0","data":{"items":[{"runId":"run-2","threadId":"t-2","projectId":"","userId":"11","createdAt":"2026-12-01T17:00:00+08:00","modelKey":"seed_image","resolution":"2K","status":"deducted","preDeducted":0,"deducted":20,"returned":0,"historyIds":["h2"]}],"nextCursor":"","hasMore":false}}`))
+		default:
+			t.Fatalf("unexpected call %d", calls.Load())
+		}
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	outFile := filepath.Join(dir, "resume.json")
+	part2File := filepath.Join(dir, "resume.part2.json")
+
+	// First run interrupts after page 1 and suggests resume.part2.json.
+	var stdout1, stderr1 bytes.Buffer
+	root1 := newTestRootCommand(t, &stdout1, &stderr1, server.URL)
+	root1.SetArgs([]string{"list-run-credits", "--all", "--format", "json", "--out", outFile})
+	err := root1.Execute()
+	if err == nil || !strings.Contains(stderr1.String(), part2File) || !strings.Contains(stderr1.String(), "--cursor json-cur-1") {
+		t.Fatalf("expected failure with %s and cursor json-cur-1, err=%v stderr=%s", part2File, err, stderr1.String())
+	}
+	origBytes, err := os.ReadFile(outFile)
+	if err != nil || !strings.Contains(string(origBytes), "run-1") {
+		t.Fatalf("expected part 1 json preserved: err=%v body=%s", err, string(origBytes))
+	}
+
+	// Resuming with --cursor into the SAME existing non-empty JSON file MUST refuse without modifying it or calling server.
+	var stdout2, stderr2 bytes.Buffer
+	root2 := newTestRootCommand(t, &stdout2, &stderr2, server.URL)
+	root2.SetArgs([]string{"list-run-credits", "--all", "--format", "json", "--out", outFile, "--cursor", "json-cur-1"})
+	err = root2.Execute()
+	if err == nil {
+		t.Fatalf("expected error refusing to overwrite existing non-empty json file")
+	}
+	if !strings.Contains(err.Error(), "part2.json") || !strings.Contains(err.Error(), "jsonl/csv") {
+		t.Fatalf("expected actionable error message, got %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("server should not be called when refusing json overwrite, calls=%d", calls.Load())
+	}
+	afterBytes, err := os.ReadFile(outFile)
+	if err != nil || string(afterBytes) != string(origBytes) {
+		t.Fatalf("existing json file was modified: before=%q after=%q err=%v", string(origBytes), string(afterBytes), err)
+	}
+
+	// Resuming into suggested part2 file succeeds cleanly.
+	var stdout3, stderr3 bytes.Buffer
+	root3 := newTestRootCommand(t, &stdout3, &stderr3, server.URL)
+	root3.SetArgs([]string{"list-run-credits", "--all", "--format", "json", "--out", part2File, "--cursor", "json-cur-1"})
+	if err := root3.Execute(); err != nil {
+		t.Fatalf("resume to part2 failed: %v stderr=%s", err, stderr3.String())
+	}
+	part2Bytes, err := os.ReadFile(part2File)
+	if err != nil || !strings.Contains(string(part2Bytes), "run-2") {
+		t.Fatalf("unexpected part2 json: err=%v body=%s", err, string(part2Bytes))
+	}
+}
+
+func TestListRunCreditsRejectsExplicitZeroLimit(t *testing.T) {
+	var called atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		called.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	root := newTestRootCommand(t, &stdout, &stderr, server.URL)
+	root.SetArgs([]string{"list-run-credits", "--limit", "0"})
+	err := root.Execute()
+	if err == nil || !strings.Contains(err.Error(), "--limit 必须在 1 到 200 之间") {
+		t.Fatalf("expected --limit 0 validation error, got err=%v", err)
+	}
+	if called.Load() {
+		t.Fatal("server must not be called when --limit 0 is rejected")
+	}
+}

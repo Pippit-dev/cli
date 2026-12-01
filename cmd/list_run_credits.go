@@ -119,7 +119,7 @@ func runListRunCredits(
 	}
 
 	limit := opts.Limit
-	if !cmd.Flags().Changed("limit") || limit == 0 {
+	if !cmd.Flags().Changed("limit") {
 		if opts.All {
 			limit = runCreditsExportLimit
 		} else {
@@ -295,7 +295,11 @@ func runListRunCredits(
 	fmt.Fprintln(stdout, formatPippitRunCreditSummaryLine(summary, hasMore))
 	fmt.Fprintln(stdout, runCreditsPippitScopeMsg)
 	if hasMore && lastCursor != "" {
-		fmt.Fprintln(stdout, "下一页: "+buildPippitRunCreditsCommand(fromDate, toDate, scope, teamID, limit, opts.All, format, outPath, lastCursor))
+		nextOut := outPath
+		if format == "json" && outPath != "" {
+			nextOut = suggestPippitResumeJSONOutPath(outPath)
+		}
+		fmt.Fprintln(stdout, "下一页: "+buildPippitRunCreditsCommand(fromDate, toDate, scope, teamID, limit, opts.All, format, nextOut, lastCursor))
 	}
 	return nil
 }
@@ -413,11 +417,17 @@ func pippitRunCreditsResumeError(
 	if summary.Count == 0 || lastCursor == "" {
 		return err
 	}
-	resumeCmd := buildPippitRunCreditsCommand(fromDate, toDate, scope, teamID, limit, all, format, outPath, lastCursor)
-	if stderr != nil {
-		fmt.Fprintf(stderr, "已导出 %d 条；中断续传命令: %s\n", summary.Count, resumeCmd)
+	resumeOut := outPath
+	extraNote := ""
+	if format == "json" && outPath != "" {
+		resumeOut = suggestPippitResumeJSONOutPath(outPath)
+		extraNote = "（json 格式不可覆盖已有文件，已切换新输出文件；如需单文件续传请用 --format jsonl/csv）"
 	}
-	return fmt.Errorf("%w（已导出 %d 条，可用 %s 续传）", err, summary.Count, resumeCmd)
+	resumeCmd := buildPippitRunCreditsCommand(fromDate, toDate, scope, teamID, limit, all, format, resumeOut, lastCursor)
+	if stderr != nil {
+		fmt.Fprintf(stderr, "已导出 %d 条；中断续传命令: %s%s\n", summary.Count, resumeCmd, extraNote)
+	}
+	return fmt.Errorf("%w（已导出 %d 条，可用 %s 续传%s）", err, summary.Count, resumeCmd, extraNote)
 }
 
 func buildPippitRunCreditsCommand(
@@ -463,6 +473,14 @@ func openPippitRunCreditExportFile(path, format string, resuming bool) (*os.File
 			return nil, false, err
 		}
 	}
+	if resuming && format == "json" {
+		if info, err := os.Stat(path); err == nil && info.Size() > 0 {
+			return nil, false, fmt.Errorf(
+				"json 格式不支持在已有非空文件 %q 上断点追加，已拒绝覆盖以免丢失历史记录；请更换新的 --out 路径（例如 %s）或改用 --format jsonl/csv",
+				path, suggestPippitResumeJSONOutPath(path),
+			)
+		}
+	}
 	if resuming && (format == "csv" || format == "jsonl") {
 		if info, err := os.Stat(path); err == nil && info.Size() > 0 {
 			f, openErr := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
@@ -471,6 +489,20 @@ func openPippitRunCreditExportFile(path, format string, resuming bool) (*os.File
 	}
 	f, err := os.Create(path)
 	return f, false, err
+}
+
+func suggestPippitResumeJSONOutPath(path string) string {
+	ext := filepath.Ext(path)
+	if !strings.EqualFold(ext, ".json") {
+		return path + ".part2.json"
+	}
+	stem := strings.TrimSuffix(path, ext)
+	if idx := strings.LastIndex(stem, ".part"); idx > 0 {
+		if n, err := strconv.Atoi(stem[idx+len(".part"):]); err == nil && n >= 1 {
+			return fmt.Sprintf("%s.part%d%s", stem[:idx], n+1, ext)
+		}
+	}
+	return stem + ".part2" + ext
 }
 
 type pippitRunCreditStreamWriter struct {
