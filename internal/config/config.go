@@ -21,6 +21,7 @@ const (
 	SubmitMarketingRunPath       = "/api/biz/v1/agent/submit_marketing_run"
 	QueryGenerateVideoResultPath = "/api/biz/v1/agent/query_generate_video_result"
 	GetCreditBalancePath         = "/api/biz/v1/skill/get_credit_balance"
+	ListRunCreditsPath           = "/api/biz/v1/skill/run_credit_list"
 	GetClientIPPath              = "/api/biz/v1/skill/get_client_ip"
 	GetWatermarkSettingPath      = "/api/biz/v1/skill/mget_user_setting"
 	UpdateWatermarkSettingPath   = "/api/biz/v1/skill/update_user_setting"
@@ -81,6 +82,7 @@ var ppeEnvPattern = regexp.MustCompile(`^ppe_[A-Za-z0-9_]+$`)
 type Paths struct {
 	SubmitRun             string
 	GetCreditBalance      string
+	ListRunCredits        string
 	GetAvailableModelList string
 	GetThread             string
 	UploadFile            string
@@ -97,6 +99,7 @@ func Load() *Config {
 		Paths: &Paths{
 			SubmitRun:             SubmitRunPath,
 			GetCreditBalance:      GetCreditBalancePath,
+			ListRunCredits:        ListRunCreditsPath,
 			GetAvailableModelList: GetAvailableModelListPath,
 			GetThread:             GetThreadPath,
 			UploadFile:            UploadFilePath,
