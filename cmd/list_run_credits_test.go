@@ -252,3 +252,141 @@ func TestListRunCreditsRejectsExplicitZeroLimit(t *testing.T) {
 		t.Fatal("server must not be called when --limit 0 is rejected")
 	}
 }
+
+func TestListRunCreditsLocksDefaultDateRangeAndRetriesHTTP503(t *testing.T) {
+	origInterval, origBackoff, origNow := runCreditsPageInterval, runCreditsBaseBackoff, runCreditsNow
+	runCreditsPageInterval = 0
+	runCreditsBaseBackoff = time.Millisecond
+	runCreditsNow = func() time.Time {
+		return time.Date(2026, 12, 1, 23, 59, 55, 0, runCreditsLocation)
+	}
+	t.Cleanup(func() {
+		runCreditsPageInterval = origInterval
+		runCreditsBaseBackoff = origBackoff
+		runCreditsNow = origNow
+	})
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode req: %v", err)
+		}
+		if req["start_date"] != "2026-11-02" || req["end_date"] != "2026-12-01" {
+			t.Fatalf("expected pinned default dates 2026-11-02..2026-12-01, got %#v", req)
+		}
+		switch calls.Add(1) {
+		case 1:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"ret":"1","errmsg":"run credit list unavailable"}`))
+		case 2:
+			runCreditsNow = func() time.Time {
+				return time.Date(2026, 12, 2, 0, 0, 5, 0, runCreditsLocation)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ret":"0","data":{"items":[{"runId":"mid-1","threadId":"t-1","projectId":"","userId":"10","createdAt":"2026-12-01T23:59:00+08:00","modelKey":"Seedance_2.5","resolution":"720p","status":"deducted","preDeducted":0,"deducted":10,"returned":0,"historyIds":["h1"]}],"nextCursor":"mid-cur-2","hasMore":true}}`))
+		case 3:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"ret":"3","errmsg":"denied"}`))
+		default:
+			t.Fatalf("unexpected call %d", calls.Load())
+		}
+	}))
+	defer server.Close()
+
+	outFile := filepath.Join(t.TempDir(), "midnight.csv")
+	var stdout, stderr bytes.Buffer
+	root := newTestRootCommand(t, &stdout, &stderr, server.URL)
+	root.SetArgs([]string{"list-run-credits", "--all", "--format", "csv", "--out", outFile})
+	err := root.Execute()
+	if err == nil {
+		t.Fatalf("expected error on page 2, stderr=%s", stderr.String())
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("expected 3 calls (503 retry + page 1 + page 2), got %d", calls.Load())
+	}
+	if !strings.Contains(stderr.String(), "--from 2026-11-02 --to 2026-12-01") || !strings.Contains(stderr.String(), "--cursor mid-cur-2") {
+		t.Fatalf("expected pinned dates in resume hint, stderr=%s", stderr.String())
+	}
+}
+
+func TestListRunCreditsTableResumeRefusesOverwriteAndFirstPageErrorPreservesFile(t *testing.T) {
+	origInterval, origBackoff := runCreditsPageInterval, runCreditsBaseBackoff
+	runCreditsPageInterval = 0
+	runCreditsBaseBackoff = time.Millisecond
+	t.Cleanup(func() {
+		runCreditsPageInterval = origInterval
+		runCreditsBaseBackoff = origBackoff
+	})
+
+	dir := t.TempDir()
+	existingFile := filepath.Join(dir, "existing.txt")
+	const sentinel = "keep-existing-content\n"
+	if err := os.WriteFile(existingFile, []byte(sentinel), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"ret":"3","errmsg":"denied"}`))
+	}))
+	defer failServer.Close()
+
+	var stdout0, stderr0 bytes.Buffer
+	root0 := newTestRootCommand(t, &stdout0, &stderr0, failServer.URL)
+	root0.SetArgs([]string{"list-run-credits", "--all", "--format", "table", "--out", existingFile})
+	if err := root0.Execute(); err == nil {
+		t.Fatal("expected error on first-page 403")
+	}
+	got, err := os.ReadFile(existingFile)
+	if err != nil || string(got) != sentinel {
+		t.Fatalf("existing file was truncated on first-page error: err=%v got=%q", err, string(got))
+	}
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ret":"0","data":{"items":[{"runId":"tbl-1","threadId":"t-1","projectId":"","userId":"10","createdAt":"2026-12-01T18:00:00+08:00","modelKey":"Seedance_2.5","resolution":"720p","status":"deducted","preDeducted":0,"deducted":12,"returned":0,"historyIds":["h1"]}],"nextCursor":"tbl-cur-1","hasMore":true}}`))
+		case 2:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"ret":"3","errmsg":"denied"}`))
+		default:
+			t.Fatalf("unexpected call %d", calls.Load())
+		}
+	}))
+	defer server.Close()
+
+	tableFile := filepath.Join(dir, "bill.txt")
+	part2File := filepath.Join(dir, "bill.part2.txt")
+
+	var stdout1, stderr1 bytes.Buffer
+	root1 := newTestRootCommand(t, &stdout1, &stderr1, server.URL)
+	root1.SetArgs([]string{"list-run-credits", "--all", "--format", "table", "--out", tableFile})
+	if err := root1.Execute(); err == nil {
+		t.Fatal("expected page 2 error")
+	}
+	if !strings.Contains(stderr1.String(), part2File) || !strings.Contains(stderr1.String(), "--cursor tbl-cur-1") {
+		t.Fatalf("expected table resume hint with %s, stderr=%s", part2File, stderr1.String())
+	}
+	part1Bytes, err := os.ReadFile(tableFile)
+	if err != nil || !strings.Contains(string(part1Bytes), "tbl-1") {
+		t.Fatalf("expected part 1 table preserved: err=%v body=%s", err, string(part1Bytes))
+	}
+
+	var stdout2, stderr2 bytes.Buffer
+	root2 := newTestRootCommand(t, &stdout2, &stderr2, server.URL)
+	root2.SetArgs([]string{"list-run-credits", "--all", "--format", "table", "--out", tableFile, "--cursor", "tbl-cur-1"})
+	if err := root2.Execute(); err == nil {
+		t.Fatal("expected refusal when resuming table into existing file")
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("server must not be called when refusing table overwrite, calls=%d", calls.Load())
+	}
+	afterBytes, err := os.ReadFile(tableFile)
+	if err != nil || string(afterBytes) != string(part1Bytes) {
+		t.Fatalf("existing table file was modified: before=%q after=%q err=%v", string(part1Bytes), string(afterBytes), err)
+	}
+}

@@ -22,19 +22,22 @@ import (
 )
 
 const (
-	runCreditsDefaultLimit   = 20
-	runCreditsExportLimit    = 200
-	runCreditsMaxLimit       = 200
-	runCreditsMaxWindowDays  = 90
-	runCreditsMaxRetries     = 5
-	runCreditsMaxRetryAfter  = 30 * time.Second
-	runCreditsDateLayout     = "2006-01-02"
-	runCreditsPippitScopeMsg = "口径说明：覆盖小云雀 Agent/画布/CLI 真实生成净消耗；不含充值入账及到期清零。"
+	runCreditsDefaultLimit      = 20
+	runCreditsExportLimit       = 200
+	runCreditsMaxLimit          = 200
+	runCreditsDefaultWindowDays = 30
+	runCreditsMaxWindowDays     = 90
+	runCreditsMaxRetries        = 5
+	runCreditsMaxRetryAfter     = 30 * time.Second
+	runCreditsDateLayout        = "2006-01-02"
+	runCreditsPippitScopeMsg    = "口径说明：覆盖小云雀 Agent/画布/CLI 真实生成净消耗；不含充值入账及到期清零。"
 )
 
 var (
 	runCreditsPageInterval = 75 * time.Millisecond
 	runCreditsBaseBackoff  = 500 * time.Millisecond
+	runCreditsLocation     = time.FixedZone("CST", 8*3600)
+	runCreditsNow          = time.Now
 )
 
 var pippitRunCreditCSVHeader = []string{
@@ -107,9 +110,14 @@ func runListRunCredits(
 	runner *common.Runner,
 	opts listRunCreditsOptions,
 ) error {
-	fromDate := strings.TrimSpace(opts.From)
-	toDate := strings.TrimSpace(opts.To)
-	if err := validateRunCreditDates(fromDate, toDate); err != nil {
+	startCursor := strings.TrimSpace(opts.Cursor)
+	fromDate, toDate, err := resolvePippitRunCreditDateWindow(
+		strings.TrimSpace(opts.From),
+		strings.TrimSpace(opts.To),
+		startCursor != "",
+		runCreditsNow(),
+	)
+	if err != nil {
 		return err
 	}
 
@@ -135,7 +143,6 @@ func runListRunCredits(
 	if err != nil {
 		return err
 	}
-	startCursor := strings.TrimSpace(opts.Cursor)
 	teamID := common.SpaceTeamID(cmd.Context())
 	if teamID == "0" {
 		teamID = ""
@@ -176,30 +183,17 @@ func runListRunCredits(
 	}
 
 	streamToStdout := outPath == ""
+	if !streamToStdout {
+		if err := validatePippitRunCreditExportTarget(outPath, format, startCursor != ""); err != nil {
+			return fmt.Errorf("打开导出文件失败: %w", err)
+		}
+	}
+
 	var (
-		dest       io.Writer
+		writer     *pippitRunCreditStreamWriter
 		closer     io.Closer
 		appendMode bool
 	)
-	if streamToStdout {
-		dest = stdout
-	} else {
-		f, isAppend, openErr := openPippitRunCreditExportFile(outPath, format, startCursor != "")
-		if openErr != nil {
-			return fmt.Errorf("打开导出文件失败: %w", openErr)
-		}
-		dest = f
-		closer = f
-		appendMode = isAppend
-	}
-
-	writer, err := newPippitRunCreditStreamWriter(dest, format, showUser, appendMode)
-	if err != nil {
-		if closer != nil {
-			_ = closer.Close()
-		}
-		return err
-	}
 
 	var summary pippitRunCreditSummary
 	cursor := startCursor
@@ -211,8 +205,10 @@ func runListRunCredits(
 	}
 
 	closeTarget := func(finalHasMore bool, finalCursor string) error {
-		werr := writer.Finish(summary, finalHasMore, finalCursor)
-		var cerr error
+		var werr, cerr error
+		if writer != nil {
+			werr = writer.Finish(summary, finalHasMore, finalCursor)
+		}
 		if closer != nil {
 			cerr = closer.Close()
 		}
@@ -238,8 +234,34 @@ func runListRunCredits(
 			Scope:     scope,
 		}, stderr)
 		if err != nil {
-			_ = closeTarget(true, lastCursor)
+			if writer != nil {
+				_ = closeTarget(true, lastCursor)
+			}
 			return pippitRunCreditsResumeError(err, stderr, summary, fromDate, toDate, scope, teamID, limit, opts.All, format, outPath, lastCursor)
+		}
+
+		// Delay creating or truncating --out until page 1 succeeds so a first-page failure preserves any existing file.
+		if writer == nil {
+			var dest io.Writer
+			if streamToStdout {
+				dest = stdout
+			} else {
+				f, isAppend, openErr := openPippitRunCreditExportFile(outPath, format, startCursor != "")
+				if openErr != nil {
+					return fmt.Errorf("打开导出文件失败: %w", openErr)
+				}
+				dest = f
+				closer = f
+				appendMode = isAppend
+			}
+			var initErr error
+			writer, initErr = newPippitRunCreditStreamWriter(dest, format, showUser, appendMode)
+			if initErr != nil {
+				if closer != nil {
+					_ = closer.Close()
+				}
+				return initErr
+			}
 		}
 
 		summary.Pages++
@@ -296,12 +318,40 @@ func runListRunCredits(
 	fmt.Fprintln(stdout, runCreditsPippitScopeMsg)
 	if hasMore && lastCursor != "" {
 		nextOut := outPath
-		if format == "json" && outPath != "" {
-			nextOut = suggestPippitResumeJSONOutPath(outPath)
+		if isNonAppendablePippitRunCreditFormat(format) && outPath != "" {
+			nextOut = suggestPippitResumePartOutPath(outPath, format)
 		}
 		fmt.Fprintln(stdout, "下一页: "+buildPippitRunCreditsCommand(fromDate, toDate, scope, teamID, limit, opts.All, format, nextOut, lastCursor))
 	}
 	return nil
+}
+
+func resolvePippitRunCreditDateWindow(fromDate, toDate string, resuming bool, now time.Time) (string, string, error) {
+	if err := validateRunCreditDates(fromDate, toDate); err != nil {
+		return "", "", err
+	}
+	if resuming {
+		return fromDate, toDate, nil
+	}
+	nowLocal := now.In(runCreditsLocation)
+	todayStart := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, runCreditsLocation)
+	switch {
+	case fromDate == "" && toDate == "":
+		fromDate = todayStart.AddDate(0, 0, -(runCreditsDefaultWindowDays - 1)).Format(runCreditsDateLayout)
+		toDate = todayStart.Format(runCreditsDateLayout)
+	case fromDate != "" && toDate == "":
+		toDate = todayStart.Format(runCreditsDateLayout)
+		if err := validateRunCreditDates(fromDate, toDate); err != nil {
+			return "", "", err
+		}
+	case fromDate == "" && toDate != "":
+		parsedEnd, err := time.Parse(runCreditsDateLayout, toDate)
+		if err != nil {
+			return "", "", fmt.Errorf("--to 必须使用 YYYY-MM-DD 格式")
+		}
+		fromDate = parsedEnd.AddDate(0, 0, -(runCreditsDefaultWindowDays - 1)).Format(runCreditsDateLayout)
+	}
+	return fromDate, toDate, nil
 }
 
 func validateRunCreditDates(fromDate, toDate string) error {
@@ -419,9 +469,9 @@ func pippitRunCreditsResumeError(
 	}
 	resumeOut := outPath
 	extraNote := ""
-	if format == "json" && outPath != "" {
-		resumeOut = suggestPippitResumeJSONOutPath(outPath)
-		extraNote = "（json 格式不可覆盖已有文件，已切换新输出文件；如需单文件续传请用 --format jsonl/csv）"
+	if isNonAppendablePippitRunCreditFormat(format) && outPath != "" {
+		resumeOut = suggestPippitResumePartOutPath(outPath, format)
+		extraNote = fmt.Sprintf("（%s 格式不可覆盖已有文件，已切换新输出文件；如需单文件续传请用 --format jsonl/csv）", format)
 	}
 	resumeCmd := buildPippitRunCreditsCommand(fromDate, toDate, scope, teamID, limit, all, format, resumeOut, lastCursor)
 	if stderr != nil {
@@ -467,18 +517,29 @@ func buildPippitRunCreditsCommand(
 	return strings.Join(parts, " ")
 }
 
+func isNonAppendablePippitRunCreditFormat(format string) bool {
+	return format == "json" || format == "table"
+}
+
+func validatePippitRunCreditExportTarget(path, format string, resuming bool) error {
+	if resuming && isNonAppendablePippitRunCreditFormat(format) {
+		if info, err := os.Stat(path); err == nil && info.Size() > 0 {
+			return fmt.Errorf(
+				"%s 格式不支持在已有非空文件 %q 上断点追加，已拒绝覆盖以免丢失历史记录；请更换新的 --out 路径（例如 %s）或改用 --format jsonl/csv",
+				format, path, suggestPippitResumePartOutPath(path, format),
+			)
+		}
+	}
+	return nil
+}
+
 func openPippitRunCreditExportFile(path, format string, resuming bool) (*os.File, bool, error) {
+	if err := validatePippitRunCreditExportTarget(path, format, resuming); err != nil {
+		return nil, false, err
+	}
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, false, err
-		}
-	}
-	if resuming && format == "json" {
-		if info, err := os.Stat(path); err == nil && info.Size() > 0 {
-			return nil, false, fmt.Errorf(
-				"json 格式不支持在已有非空文件 %q 上断点追加，已拒绝覆盖以免丢失历史记录；请更换新的 --out 路径（例如 %s）或改用 --format jsonl/csv",
-				path, suggestPippitResumeJSONOutPath(path),
-			)
 		}
 	}
 	if resuming && (format == "csv" || format == "jsonl") {
@@ -491,9 +552,15 @@ func openPippitRunCreditExportFile(path, format string, resuming bool) (*os.File
 	return f, false, err
 }
 
-func suggestPippitResumeJSONOutPath(path string) string {
+func suggestPippitResumePartOutPath(path, format string) string {
 	ext := filepath.Ext(path)
-	if !strings.EqualFold(ext, ".json") {
+	if ext == "" {
+		if format == "json" {
+			return path + ".part2.json"
+		}
+		return path + ".part2.txt"
+	}
+	if format == "json" && !strings.EqualFold(ext, ".json") {
 		return path + ".part2.json"
 	}
 	stem := strings.TrimSuffix(path, ext)
