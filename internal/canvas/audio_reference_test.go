@@ -32,6 +32,8 @@ func TestApplyAudioEdgeReference(t *testing.T) {
 		return PatchEntry{AssetID: rootID, Op: op, Path: path, Value: json.RawMessage(value)}
 	}
 	legacy := strings.Replace(generation, `"referenceSource":"canvas-edge",`, "", 1)
+	edgeOnly := strings.Replace(legacy, `"nodeAssetId":"source-node","sourceNodeId":"source-node",`, "", 1)
+	embeddedOnly := strings.ReplaceAll(edgeOnly, "audio-material", "embedded-material")
 	otherSource := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(generation, "source-node", "node-b"), "audio-material", "material-b"), "cloud-audio", "cloud-b")
 	rewire := rootPatch("replace", "/content/edges/edge/source", `"node-b"`)
 
@@ -43,20 +45,26 @@ func TestApplyAudioEdgeReference(t *testing.T) {
 		wantSourceReads int
 	}{
 		{"incident", node, []PatchEntry{patch("/content/generation", incident)}, "pippitAssetId", 0},
+		{"legacy-edge-only", node, []PatchEntry{patch("/content/generation", edgeOnly)}, "", 1},
+		{"edge-only-material-mismatch", node, []PatchEntry{patch("/content/generation", embeddedOnly)}, "pippitAssetId", 1},
+		{"embedded-good", node, []PatchEntry{patch("/content/generation", embeddedOnly)}, "", 0},
+		{"embedded-stale-material", node, []PatchEntry{valid}, "pippitAssetId", 0},
+		{"embedded-deleted-in-transaction", node, []PatchEntry{valid, {AssetID: source, Op: "remove", Path: ""}}, "nodeAssetId", 0},
+		{"embedded-source-updated", node, []PatchEntry{valid, {AssetID: source, Op: "replace", Path: "/content/pippitAssetId", Value: json.RawMessage(`"audio-material"`)}}, "", 0},
 		{"legacy-valid", node, []PatchEntry{patch("/content/generation", legacy)}, "", 1},
 		{"legacy-edge-cloud-id", node, []PatchEntry{patch("/content/generation", strings.ReplaceAll(legacy, "audio-material", "cloud-audio"))}, "pippitAssetId", 0},
 		{"legacy-source-only-cloud-id", node, []PatchEntry{patch("/content/generation", strings.ReplaceAll(strings.ReplaceAll(legacy, `"edgeId":"edge",`, ""), "audio-material", "cloud-audio"))}, "pippitAssetId", 0},
 		{"edge-to-A-output-from-B", node, []PatchEntry{patch("/content/generation", otherSource)}, "sourceNodeId", 0},
-		{"other-target-edge", node, []PatchEntry{patch(refPath+"/edgeId", `"second-edge"`)}, "edgeId", 1},
-		{"missing-edge", node, []PatchEntry{patch(refPath+"/edgeId", `"removed"`)}, "edgeId", 1},
-		{"deleted-edge-in-batch", node, []PatchEntry{valid, rootPatch("remove", "/content/edges/edge", "")}, "edgeId", 1},
+		{"other-target-edge", node, []PatchEntry{patch(refPath+"/edgeId", `"second-edge"`)}, "edgeId", 0},
+		{"missing-edge", node, []PatchEntry{patch(refPath+"/edgeId", `"removed"`)}, "edgeId", 0},
+		{"deleted-edge-in-batch", node, []PatchEntry{valid, rootPatch("remove", "/content/edges/edge", "")}, "edgeId", 0},
 		{"rewire-in-batch", node, []PatchEntry{patch("/content/generation", otherSource), rewire}, "", 0},
-		{"stale-after-rewire", node, []PatchEntry{rewire, valid}, "sourceNodeId", 1},
+		{"stale-after-rewire", node, []PatchEntry{rewire, valid}, "sourceNodeId", 0},
 		{"rewire-overwritten-by-root-content", node, []PatchEntry{rewire, rootPatch("replace", "/content", rootContent), valid}, "", 1},
 		{"created-root-then-rewire", node, []PatchEntry{rootPatch("add", "", root), rewire, patch("/content/generation", otherSource)}, "", 0},
 		{"invalid-second-target", node, []PatchEntry{second, patch("/content/generation", incident)}, "pippitAssetId", 0},
-		{"missing-source-node", node, []PatchEntry{{AssetID: testNodeID, Op: "remove", Path: refPath + "/sourceNodeId"}}, "sourceNodeId", 0},
-		{"missing-node-asset", node, []PatchEntry{{AssetID: testNodeID, Op: "remove", Path: refPath + "/nodeAssetId"}}, "nodeAssetId", 0},
+		{"missing-source-node", node, []PatchEntry{{AssetID: testNodeID, Op: "remove", Path: refPath + "/sourceNodeId"}}, "", 1},
+		{"missing-node-asset", node, []PatchEntry{{AssetID: testNodeID, Op: "remove", Path: refPath + "/nodeAssetId"}}, "", 1},
 		{"wrong-material", node, []PatchEntry{patch(refPath+"/pippitAssetId", `"another-material"`)}, "pippitAssetId", 1},
 		{"wrong-cloud", node, []PatchEntry{patch(refPath+"/assetId", `"another-cloud"`)}, "assetId", 1},
 		{"missing-source", node, []PatchEntry{patch(refPath+"/nodeAssetId", `"unknown"`)}, "nodeAssetId", 0},
@@ -81,7 +89,11 @@ func TestApplyAudioEdgeReference(t *testing.T) {
 						var asset any
 						switch id {
 						case rootID:
-							snapshot := `{"root_canvas_id":"root-canvas","assets":{"root-canvas":` + root + `}}`
+							embedded := ""
+							if strings.HasPrefix(tc.name, "embedded-") {
+								embedded = `,"source-node":{"type":"biz/audio","content":{"pippitAssetId":"embedded-material","assetId":"cloud-audio"}}`
+							}
+							snapshot := `{"root_canvas_id":"root-canvas","assets":{"root-canvas":` + root + embedded + `}}`
 							asset = map[string]any{"PippitAssetID": id, "TextInfo": map[string]string{"content": snapshot}}
 						case "node-b":
 							asset = map[string]any{"PippitAssetID": id, "TextInfo": map[string]string{"content": `{"type":"biz/audio","content":{"pippitAssetId":"material-b","assetId":"cloud-b"}}`}}

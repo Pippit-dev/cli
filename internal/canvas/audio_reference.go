@@ -20,7 +20,7 @@ func touchesGenerationReferences(path string) bool {
 }
 
 type audioEdgeReference struct {
-	target, path, edgeID, nodeAssetID, material, cloud string
+	target, path, edgeID, sourceNodeID, nodeAssetID, material, cloud string
 }
 
 func audioEdgeReferences(target string, node map[string]json.RawMessage) ([]audioEdgeReference, error) {
@@ -54,20 +54,20 @@ func audioEdgeReferences(target string, node map[string]json.RawMessage) ([]audi
 		if ref.AssetID != "" && ref.AssetID == ref.PippitAssetID {
 			return nil, mediaIdentityError(target, path+"/pippitAssetId", "use the source audio output's Pippit material ID; assetId holds the cloud media ID")
 		}
-		if strings.TrimSpace(ref.EdgeID) == "" || strings.TrimSpace(ref.NodeAssetID) == "" || strings.TrimSpace(ref.SourceNodeID) == "" {
-			return nil, mediaIdentityError(target, path, "audio canvas-edge requires edgeId, sourceNodeId and nodeAssetId from the connected source")
+		if strings.TrimSpace(ref.EdgeID) == "" {
+			return nil, mediaIdentityError(target, path+"/edgeId", "expected an incoming canvas edge for this audio node")
 		}
-		if ref.NodeAssetID != ref.SourceNodeID {
-			return nil, mediaIdentityError(target, path+"/nodeAssetId", "expected the audio node identified by sourceNodeId")
-		}
-		result = append(result, audioEdgeReference{target: target, path: path, edgeID: ref.EdgeID, nodeAssetID: ref.NodeAssetID, material: ref.PippitAssetID, cloud: ref.AssetID})
+		result = append(result, audioEdgeReference{
+			target: target, path: path, edgeID: ref.EdgeID, sourceNodeID: ref.SourceNodeID,
+			nodeAssetID: ref.NodeAssetID, material: ref.PippitAssetID, cloud: ref.AssetID,
+		})
 	}
 	return result, nil
 }
 
 // Prefer the source node's final state in this transaction. Fetch remaining
 // source nodes once even when several targets reference the same audio.
-func validateAudioReferenceSources(ctx context.Context, request ApplyRequest, refs []audioEdgeReference, nodes map[string]map[string]json.RawMessage, runner *common.Runner) error {
+func validateAudioReferenceSources(ctx context.Context, request ApplyRequest, refs []audioEdgeReference, state *applyNodeState, runner *common.Runner) error {
 	if len(refs) == 0 {
 		return nil
 	}
@@ -75,44 +75,32 @@ func validateAudioReferenceSources(ctx context.Context, request ApplyRequest, re
 	if rootID == "" {
 		return mediaIdentityError(refs[0].target, refs[0].path+"/edgeId", "root_pippit_asset_id is required to verify the canvas edge")
 	}
-	var missing []string
-	if _, known := nodes[rootID]; !known {
-		missing = append(missing, rootID)
-		nodes[rootID] = nil
+	if err := state.load(ctx, []string{rootID}, runner); err != nil {
+		return err
 	}
-	for _, ref := range refs {
-		if _, known := nodes[ref.nodeAssetID]; !known {
-			missing = append(missing, ref.nodeAssetID)
-			nodes[ref.nodeAssetID] = nil
-		}
-	}
-	if len(missing) > 0 {
-		result, err := queryAssets(ctx, missing, false, runner)
-		if err != nil {
-			return fmt.Errorf("canvas audio reference preflight failed: %w", err)
-		}
-		for _, raw := range result.Assets {
-			id, _ := assetIDFromRaw(raw)
-			node, err := decodeApplyAsset(raw, id, rootID)
-			if err != nil {
-				return mediaIdentityError(id, "/content", err.Error())
-			}
-			nodes[id] = node
-		}
-	}
-	edges, err := finalAudioReferenceEdges(rootID, nodes[rootID], request.Transactions[0].Patches)
+	edges, err := finalAudioReferenceEdges(rootID, state.nodes[rootID], request.Transactions[0].Patches)
 	if err != nil {
 		return mediaIdentityError(rootID, "/content/edges", err.Error())
 	}
+	var sources []string
 	for _, ref := range refs {
 		edge, ok := edges[ref.edgeID]
-		if !ok || edge.ID != ref.edgeID || edge.Target != ref.target {
+		if !ok || edge.ID != ref.edgeID || edge.Target != ref.target || edge.Source == "" {
 			return mediaIdentityError(ref.target, ref.path+"/edgeId", "expected an incoming canvas edge for this audio node")
 		}
-		if edge.Source != ref.nodeAssetID {
+		if ref.sourceNodeID != "" && edge.Source != ref.sourceNodeID {
 			return mediaIdentityError(ref.target, ref.path+"/sourceNodeId", "expected the source of the referenced canvas edge")
 		}
-		kind, material, cloud, err := readNodeIdentity(nodes[ref.nodeAssetID])
+		if ref.nodeAssetID != "" && edge.Source != ref.nodeAssetID {
+			return mediaIdentityError(ref.target, ref.path+"/nodeAssetId", "expected the source of the referenced canvas edge")
+		}
+		sources = append(sources, edge.Source)
+	}
+	if err := state.load(ctx, sources, runner); err != nil {
+		return err
+	}
+	for i, ref := range refs {
+		kind, material, cloud, err := readNodeIdentity(state.nodes[sources[i]])
 		if err != nil || kind != "audio" {
 			return mediaIdentityError(ref.target, ref.path+"/nodeAssetId", "expected a readable source audio node")
 		}
@@ -127,23 +115,6 @@ func validateAudioReferenceSources(ctx context.Context, request ApplyRequest, re
 		}
 	}
 	return nil
-}
-
-// Snapshots may store the root directly or in the document's assets map.
-func decodeApplyAsset(raw json.RawMessage, id, rootID string) (map[string]json.RawMessage, error) {
-	node, err := decodeNodeAsset(raw)
-	if err != nil || id != rootID || node["assets"] == nil || node["content"] != nil {
-		return node, err
-	}
-	var assets map[string]json.RawMessage
-	if err := json.Unmarshal(node["assets"], &assets); err != nil {
-		return nil, err
-	}
-	var root map[string]json.RawMessage
-	if err := json.Unmarshal(assets[rootID], &root); err != nil {
-		return nil, fmt.Errorf("cannot read root asset %q in canvas snapshot: %w", rootID, err)
-	}
-	return root, nil
 }
 
 type audioReferenceEdge struct {
