@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/Pippit-dev/pippit-cli/internal/common"
@@ -103,7 +104,7 @@ func touchesMediaIdentity(path string) bool {
 			return true
 		}
 	}
-	return false
+	return touchesGenerationReferences(path)
 }
 
 func decodeNodeAsset(raw json.RawMessage) (map[string]json.RawMessage, error) {
@@ -206,9 +207,13 @@ func readNodeIdentity(node map[string]json.RawMessage) (kind, pippitID, mediaID 
 func validateApplyMediaIdentities(ctx context.Context, request ApplyRequest, runner *common.Runner) error {
 	patches := request.Transactions[0].Patches
 	affected := make(map[string]bool)
+	referencesTouched := make(map[string]bool)
 	var ordered []string
 	var toQuery []string
 	for _, patch := range patches {
+		if touchesGenerationReferences(patch.Path) {
+			referencesTouched[patch.AssetID] = true
+		}
 		if touchesMediaIdentity(patch.Path) && !affected[patch.AssetID] {
 			affected[patch.AssetID] = true
 			ordered = append(ordered, patch.AssetID)
@@ -217,27 +222,38 @@ func validateApplyMediaIdentities(ctx context.Context, request ApplyRequest, run
 			}
 		}
 	}
-	nodes := make(map[string]map[string]json.RawMessage)
+	state := applyNodeState{rootID: request.RootPippitAssetID, nodes: make(map[string]map[string]json.RawMessage)}
+	nodes := state.nodes
 	previousNodes := make(map[string]map[string]json.RawMessage)
 	type identity struct{ nodeID, kind, pippitID, mediaID string }
 	previous := make(map[string]identity)
-	if len(toQuery) > 0 {
-		result, err := queryAssets(ctx, toQuery, true, runner)
-		if err != nil {
-			return fmt.Errorf("canvas media identity preflight failed: %w", err)
+	// When a transaction edits several assets, a source or target base can live
+	// solely in the root snapshot. Read that snapshot before resolving the bases.
+	if len(toQuery) > 0 && len(ordered) > 1 && len(referencesTouched) > 0 && state.rootID != "" && (!affected[state.rootID] || slices.Contains(toQuery, state.rootID)) {
+		if err := state.load(ctx, []string{state.rootID}, runner); err != nil {
+			return err
 		}
-		for _, raw := range result.Assets {
-			id, _ := assetIDFromRaw(raw)
-			node, err := decodeNodeAsset(raw)
-			if err != nil {
-				return mediaIdentityError(id, "/content", err.Error())
-			}
-			nodes[id] = node
-			previousNodes[id] = maps.Clone(node)
-			kind, pippitID, mediaID, readErr := readNodeIdentity(node)
-			if readErr == nil {
-				previous[id] = identity{id, kind, pippitID, mediaID}
-			}
+	}
+	if err := state.load(ctx, toQuery, runner); err != nil {
+		return err
+	}
+	// A single edited target is normally a standalone asset. Older canvases may
+	// only have its base inside the snapshot.
+	if len(toQuery) == 1 && nodes[toQuery[0]] == nil && state.rootID != "" && !affected[state.rootID] {
+		if err := state.load(ctx, []string{state.rootID}, runner); err != nil {
+			return err
+		}
+		nodes[toQuery[0]] = state.embeddedNode(toQuery[0])
+	}
+	for _, id := range toQuery {
+		node := nodes[id]
+		if node == nil {
+			return mediaIdentityError(id, "/content", "cannot validate a patch without its node base")
+		}
+		previousNodes[id] = maps.Clone(node)
+		kind, pippitID, mediaID, readErr := readNodeIdentity(node)
+		if readErr == nil {
+			previous[id] = identity{id, kind, pippitID, mediaID}
 		}
 	}
 	for _, patch := range patches {
@@ -250,6 +266,7 @@ func validateApplyMediaIdentities(ctx context.Context, request ApplyRequest, run
 		}
 		nodes[patch.AssetID] = node
 	}
+	var references []audioEdgeReference
 	var identities []identity
 	var materialIDs []string
 	seen := make(map[string]bool)
@@ -262,6 +279,13 @@ func validateApplyMediaIdentities(ctx context.Context, request ApplyRequest, run
 			if err := validateImageSubjectBinding(nodeID, nodes[nodeID], previousNodes[nodeID]); err != nil {
 				return err
 			}
+		}
+		if kind == "audio" && referencesTouched[nodeID] {
+			refs, err := audioEdgeReferences(nodeID, nodes[nodeID])
+			if err != nil {
+				return err
+			}
+			references = append(references, refs...)
 		}
 		if kind == "" || (pippitID == "" && mediaID == "") {
 			continue
@@ -283,6 +307,9 @@ func validateApplyMediaIdentities(ctx context.Context, request ApplyRequest, run
 			materialIDs = append(materialIDs, pippitID)
 			seen[pippitID] = true
 		}
+	}
+	if err := validateAudioReferenceSources(ctx, request, references, &state, runner); err != nil {
+		return err
 	}
 	if len(materialIDs) == 0 {
 		return nil

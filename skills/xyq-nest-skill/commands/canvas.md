@@ -48,6 +48,7 @@ node "CANVAS_ENTRY" canvas command guide
 ## 边界与易混淆点
 
 - `create_biz_node` 可建立文字、图片、视频、音频、角色、场景、3D、多轨等业务节点；具体 `nodeKind` 以 schema 为准。创建节点本身不执行生成。
+- 音频节点的 `generation.references` 使用画布连线时，`edgeId`、`sourceNodeId` 取自实际连线，`nodeAssetId` 填被引用的源节点资产 ID。已有音频产物的 `assetId`、`pippitAssetId` 分别读取源节点的 `content.assetId`（云相册）和 `content.pippitAssetId`（Pippit 素材）。
 - 提示词标签只解析已有画布节点及目标草稿中的引用。只有上传得到的裸 ID 不能自动加入草稿；无法解析时停止，不能用临时 URL 或虚构引用替代。普通提示词更新不等于故事板脚本编辑。
 - 目前没有公开的故事板镜头增删排序、脚本保存、指定镜头生成领域命令；`guide storyboard` 是说明，不是执行能力。底层补丁不能替代这些业务流程。
 - 3D 和多轨命令编辑文档，不提供截图、渲染或最终视频导出。多轨时间为整数微秒，3D 动画时间区分帧和源动画秒；先查字段 schema。
