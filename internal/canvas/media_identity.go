@@ -103,7 +103,7 @@ func touchesMediaIdentity(path string) bool {
 			return true
 		}
 	}
-	return false
+	return touchesGenerationReferences(path)
 }
 
 func decodeNodeAsset(raw json.RawMessage) (map[string]json.RawMessage, error) {
@@ -206,9 +206,13 @@ func readNodeIdentity(node map[string]json.RawMessage) (kind, pippitID, mediaID 
 func validateApplyMediaIdentities(ctx context.Context, request ApplyRequest, runner *common.Runner) error {
 	patches := request.Transactions[0].Patches
 	affected := make(map[string]bool)
+	referencesTouched := make(map[string]bool)
 	var ordered []string
 	var toQuery []string
 	for _, patch := range patches {
+		if touchesGenerationReferences(patch.Path) {
+			referencesTouched[patch.AssetID] = true
+		}
 		if touchesMediaIdentity(patch.Path) && !affected[patch.AssetID] {
 			affected[patch.AssetID] = true
 			ordered = append(ordered, patch.AssetID)
@@ -250,6 +254,7 @@ func validateApplyMediaIdentities(ctx context.Context, request ApplyRequest, run
 		}
 		nodes[patch.AssetID] = node
 	}
+	var references []audioEdgeReference
 	var identities []identity
 	var materialIDs []string
 	seen := make(map[string]bool)
@@ -262,6 +267,13 @@ func validateApplyMediaIdentities(ctx context.Context, request ApplyRequest, run
 			if err := validateImageSubjectBinding(nodeID, nodes[nodeID], previousNodes[nodeID]); err != nil {
 				return err
 			}
+		}
+		if kind == "audio" && referencesTouched[nodeID] {
+			refs, err := audioEdgeReferences(nodeID, nodes[nodeID])
+			if err != nil {
+				return err
+			}
+			references = append(references, refs...)
 		}
 		if kind == "" || (pippitID == "" && mediaID == "") {
 			continue
@@ -283,6 +295,9 @@ func validateApplyMediaIdentities(ctx context.Context, request ApplyRequest, run
 			materialIDs = append(materialIDs, pippitID)
 			seen[pippitID] = true
 		}
+	}
+	if err := validateAudioReferenceSources(ctx, references, nodes, runner); err != nil {
+		return err
 	}
 	if len(materialIDs) == 0 {
 		return nil
