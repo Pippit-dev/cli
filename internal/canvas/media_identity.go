@@ -232,7 +232,7 @@ func validateApplyMediaIdentities(ctx context.Context, request ApplyRequest, run
 		}
 		for _, raw := range result.Assets {
 			id, _ := assetIDFromRaw(raw)
-			node, err := decodeNodeAsset(raw)
+			node, err := decodeApplyAsset(raw, id, request.RootPippitAssetID)
 			if err != nil {
 				return mediaIdentityError(id, "/content", err.Error())
 			}
@@ -296,7 +296,7 @@ func validateApplyMediaIdentities(ctx context.Context, request ApplyRequest, run
 			seen[pippitID] = true
 		}
 	}
-	if err := validateAudioReferenceSources(ctx, references, nodes, runner); err != nil {
+	if err := validateAudioReferenceSources(ctx, request, references, nodes, runner); err != nil {
 		return err
 	}
 	if len(materialIDs) == 0 {
