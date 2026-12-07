@@ -54,8 +54,8 @@ func audioEdgeReferences(target string, node map[string]json.RawMessage) ([]audi
 		if ref.AssetID != "" && ref.AssetID == ref.PippitAssetID {
 			return nil, mediaIdentityError(target, path+"/pippitAssetId", "use the source audio output's Pippit material ID; assetId holds the cloud media ID")
 		}
-		if strings.TrimSpace(ref.EdgeID) == "" {
-			return nil, mediaIdentityError(target, path+"/edgeId", "expected an incoming canvas edge for this audio node")
+		if ref.EdgeID == "" && strings.TrimSpace(ref.SourceNodeID) == "" {
+			return nil, mediaIdentityError(target, path+"/edgeId", "expected edgeId or sourceNodeId for this audio node")
 		}
 		result = append(result, audioEdgeReference{
 			target: target, path: path, edgeID: ref.EdgeID, sourceNodeID: ref.SourceNodeID,
@@ -84,9 +84,9 @@ func validateAudioReferenceSources(ctx context.Context, request ApplyRequest, re
 	}
 	var sources []string
 	for _, ref := range refs {
-		edge, ok := edges[ref.edgeID]
-		if !ok || edge.ID != ref.edgeID || edge.Target != ref.target || edge.Source == "" {
-			return mediaIdentityError(ref.target, ref.path+"/edgeId", "expected an incoming canvas edge for this audio node")
+		edge, err := resolveAudioReferenceEdge(edges, ref)
+		if err != nil {
+			return err
 		}
 		if ref.sourceNodeID != "" && edge.Source != ref.sourceNodeID {
 			return mediaIdentityError(ref.target, ref.path+"/sourceNodeId", "expected the source of the referenced canvas edge")
@@ -119,6 +119,31 @@ func validateAudioReferenceSources(ctx context.Context, request ApplyRequest, re
 
 type audioReferenceEdge struct {
 	ID, Source, Target string
+}
+
+func resolveAudioReferenceEdge(edges map[string]audioReferenceEdge, ref audioEdgeReference) (audioReferenceEdge, error) {
+	if ref.edgeID != "" {
+		edge := edges[ref.edgeID]
+		if edge.ID != ref.edgeID || edge.Target != ref.target || edge.Source == "" {
+			return audioReferenceEdge{}, mediaIdentityError(ref.target, ref.path+"/edgeId", "expected an incoming canvas edge for this audio node")
+		}
+		return edge, nil
+	}
+
+	var match audioReferenceEdge
+	for id, edge := range edges {
+		if edge.Source != ref.sourceNodeID || edge.Target != ref.target {
+			continue
+		}
+		if match.ID != "" || id == "" || edge.ID != id {
+			return audioReferenceEdge{}, mediaIdentityError(ref.target, ref.path+"/edgeId", "provide an explicit edgeId to identify the incoming canvas edge")
+		}
+		match = edge
+	}
+	if match.ID == "" {
+		return audioReferenceEdge{}, mediaIdentityError(ref.target, ref.path+"/sourceNodeId", "no incoming canvas edge from this source")
+	}
+	return match, nil
 }
 
 func finalAudioReferenceEdges(rootID string, root map[string]json.RawMessage, patches []PatchEntry) (map[string]audioReferenceEdge, error) {

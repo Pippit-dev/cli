@@ -243,12 +243,7 @@ func validateApplyMediaIdentities(ctx context.Context, request ApplyRequest, run
 		if err := state.load(ctx, []string{state.rootID}, runner); err != nil {
 			return err
 		}
-		if _, embedded := state.embedded[toQuery[0]]; embedded {
-			delete(nodes, toQuery[0])
-			if err := state.load(ctx, toQuery, runner); err != nil {
-				return err
-			}
-		}
+		nodes[toQuery[0]] = state.embeddedNode(toQuery[0])
 	}
 	for _, id := range toQuery {
 		node := nodes[id]

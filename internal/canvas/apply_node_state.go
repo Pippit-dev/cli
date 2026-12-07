@@ -16,23 +16,29 @@ type applyNodeState struct {
 	embedded map[string]json.RawMessage
 }
 
+// A snapshot can list a node before its document has been embedded.
+func (s *applyNodeState) embeddedNode(id string) map[string]json.RawMessage {
+	var node map[string]json.RawMessage
+	if raw := s.embedded[id]; len(raw) == 0 || json.Unmarshal(raw, &node) != nil {
+		return nil
+	}
+	if content := node["content"]; len(content) == 0 || content[0] != '{' {
+		return nil
+	}
+	return node
+}
+
 func (s *applyNodeState) load(ctx context.Context, ids []string, runner *common.Runner) error {
 	var missing []string
 	for _, id := range ids {
 		if _, loaded := s.nodes[id]; loaded {
 			continue
 		}
-		s.nodes[id] = nil
-		raw, ok := s.embedded[id]
-		if !ok {
-			missing = append(missing, id)
-			continue
-		}
-		var node map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &node); err != nil {
-			return mediaIdentityError(id, "/content", err.Error())
-		}
+		node := s.embeddedNode(id)
 		s.nodes[id] = node
+		if node == nil {
+			missing = append(missing, id)
+		}
 	}
 	if len(missing) == 0 {
 		return nil
