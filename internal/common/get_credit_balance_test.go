@@ -92,6 +92,30 @@ func TestGetCreditBalanceWithScopeTeamReturnsPool(t *testing.T) {
 	}
 }
 
+func TestGetCreditBalanceWithScopeRejectsLegacyResponseMissingTeamPool(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		response string
+	}{
+		{
+			name:     "missing team_pool_remain_amount",
+			response: `{"ret":"0","log_id":"log_legacy","data":{"total_remain_amount":"200"}}`,
+		},
+		{
+			name:     "null team_pool_remain_amount",
+			response: `{"ret":"0","log_id":"log_legacy_null","data":{"total_remain_amount":"200","team_pool_remain_amount":null}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &creditBalanceFakeClient{response: tc.response}
+			_, err := GetCreditBalanceWithScope(context.Background(), &Runner{Client: client}, "team")
+			if err == nil || !strings.Contains(err.Error(), "当前服务端不支持团队余额查询") || !strings.Contains(err.Error(), "team_pool_remain_amount") {
+				t.Fatalf("GetCreditBalanceWithScope(team) error = %v, want unsupported server error", err)
+			}
+		})
+	}
+}
+
 func TestGetCreditBalanceWithScopeRejectsInvalidScope(t *testing.T) {
 	client := &creditBalanceFakeClient{}
 	if _, err := GetCreditBalanceWithScope(context.Background(), &Runner{Client: client}, "pool"); err == nil {

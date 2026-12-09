@@ -68,6 +68,9 @@ func GetCreditBalanceWithScope(ctx context.Context, runner *Runner, rawScope str
 	if resp.Data.TotalRemainAmount == nil {
 		return nil, NewLogIDError("get_credit_balance 响应缺少 data.total_remain_amount", resp.LogID)
 	}
+	if scope == "team" && resp.Data.TeamPoolRemainAmount == nil {
+		return nil, NewLogIDError("当前服务端不支持团队余额查询（响应缺少 data.team_pool_remain_amount）", resp.LogID)
+	}
 
 	return &GetCreditBalanceResult{
 		TotalRemainAmount:    *resp.Data.TotalRemainAmount,

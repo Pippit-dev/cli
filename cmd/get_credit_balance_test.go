@@ -97,3 +97,23 @@ func TestGetCreditBalanceCommandSupportsTeamScope(t *testing.T) {
 		t.Fatalf("stdout = %q, want %q", got, want)
 	}
 }
+
+func TestGetCreditBalanceCommandRejectsLegacyServerForTeamScope(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ret":"0","log_id":"log_old","data":{"total_remain_amount":"200"}}`))
+	}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	root := newTestRootCommand(t, &stdout, &stderr, server.URL)
+	root.SetArgs([]string{"get-credit-balance", "--scope", "team"})
+
+	err := root.Execute()
+	if err == nil {
+		t.Fatalf("Execute() error = nil, want error for legacy server response; stdout=%q", stdout.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("stdout = %q, want empty stdout on legacy server rejection", stdout.String())
+	}
+}
