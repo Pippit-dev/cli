@@ -73,3 +73,55 @@ func TestGetCreditBalanceBusinessErrorIncludesLogID(t *testing.T) {
 		t.Fatalf("GetCreditBalance() error = %v, want business error and log_id", err)
 	}
 }
+
+func TestGetCreditBalanceWithScopeTeamReturnsPool(t *testing.T) {
+	client := &creditBalanceFakeClient{
+		response: `{"ret":"0","log_id":"log_team","data":{"total_remain_amount":"12000","team_pool_remain_amount":"0"}}`,
+	}
+
+	result, err := GetCreditBalanceWithScope(context.Background(), &Runner{Client: client}, "team")
+	if err != nil {
+		t.Fatalf("GetCreditBalanceWithScope() error = %v", err)
+	}
+	if result.TotalRemainAmount != 12000 || result.TeamPoolRemainAmount == nil || *result.TeamPoolRemainAmount != 0 {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	reqBody, ok := client.body.(getCreditBalanceRequest)
+	if !ok || reqBody.Scope != "team" {
+		t.Fatalf("body = %#v, want scope=team", client.body)
+	}
+}
+
+func TestGetCreditBalanceWithScopeRejectsLegacyResponseMissingTeamPool(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		response string
+	}{
+		{
+			name:     "missing team_pool_remain_amount",
+			response: `{"ret":"0","log_id":"log_legacy","data":{"total_remain_amount":"200"}}`,
+		},
+		{
+			name:     "null team_pool_remain_amount",
+			response: `{"ret":"0","log_id":"log_legacy_null","data":{"total_remain_amount":"200","team_pool_remain_amount":null}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &creditBalanceFakeClient{response: tc.response}
+			_, err := GetCreditBalanceWithScope(context.Background(), &Runner{Client: client}, "team")
+			if err == nil || !strings.Contains(err.Error(), "当前服务端不支持团队余额查询") || !strings.Contains(err.Error(), "team_pool_remain_amount") {
+				t.Fatalf("GetCreditBalanceWithScope(team) error = %v, want unsupported server error", err)
+			}
+		})
+	}
+}
+
+func TestGetCreditBalanceWithScopeRejectsInvalidScope(t *testing.T) {
+	client := &creditBalanceFakeClient{}
+	if _, err := GetCreditBalanceWithScope(context.Background(), &Runner{Client: client}, "pool"); err == nil {
+		t.Fatal("expected error for invalid scope")
+	}
+	if client.path != "" {
+		t.Fatalf("invalid scope must not invoke HTTP request, got path %q", client.path)
+	}
+}
